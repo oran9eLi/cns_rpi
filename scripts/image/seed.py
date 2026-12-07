@@ -20,7 +20,7 @@ RETIRED_NETWORK_UNITS = ('systemd-networkd.service', 'systemd-networkd.socket',
                          'systemd-networkd-wait-online.service', 'iwd.service',
                          'ModemManager.service')
 
-LAN_PACKAGES = ('sudo', 'wpasupplicant', 'iw', 'rfkill')
+LAN_PACKAGES = ('sudo', 'wpasupplicant', 'iw', 'rfkill', 'avahi-daemon')
 
 
 class OfflineSystemd(Systemd):
@@ -84,7 +84,7 @@ def install_lan_provisioning(root, services):
     (libexec / 'cns-rpi-lanctl').symlink_to('cns-rpi-provisioning/lanctl.py')
     units = root / 'etc/systemd/system'
     shutil.copyfile(ROOT / 'image/units/cns-rpi-firstboot.service', units / 'cns-rpi-firstboot.service')
-    for name in ('cns-rpi.service', 'cellular-dialup.service', 'ssh.service'):
+    for name in ('cns-rpi.service', 'cellular-dialup.service', 'ssh.service', 'avahi-daemon.service'):
         dropin = units / f'{name}.d/10-cns-provisioned.conf'
         dropin.parent.mkdir(parents=True, exist_ok=True)
         gate = ('[Unit]\nAfter=cns-rpi-firstboot.service\n'
@@ -99,6 +99,7 @@ def install_lan_provisioning(root, services):
     services._run('mask', 'ssh.socket')
     services.enable('cns-rpi-firstboot.service')
     services.enable('ssh.service')
+    services.enable('avahi-daemon.service')
 
 
 def seed(root, archive, sha256, source_commit, business_config, server_url, *, mode='server'):

@@ -15,13 +15,13 @@ def verify_lan(root):
     if (units / 'timers.target.wants/cns-rpi-maintenance.timer').is_symlink():
         raise ValueError('LAN image enables the maintenance timer')
     for name in ('cns-rpi-firstboot.service', 'ssh.service', 'ssh-hostkeys-generate.service',
-                 'NetworkManager.service'):
+                 'NetworkManager.service', 'avahi-daemon.service'):
         if not (units / 'multi-user.target.wants' / name).is_symlink():
             raise ValueError(f'LAN image must enable {name}')
     ssh_socket = units / 'ssh.socket'
     if not ssh_socket.is_symlink() or ssh_socket.readlink() != Path('/dev/null'):
         raise ValueError('LAN image must mask SSH socket activation')
-    for name in ('cns-rpi.service', 'cellular-dialup.service', 'ssh.service'):
+    for name in ('cns-rpi.service', 'cellular-dialup.service', 'ssh.service', 'avahi-daemon.service'):
         gate = (units / f'{name}.d') / '10-cns-provisioned.conf'
         rules = gate.read_text().splitlines()
         if ('After=cns-rpi-firstboot.service' not in rules

@@ -50,7 +50,8 @@ class FactoryImageTests(unittest.TestCase):
     def seed_release(self, mode='server', server_url='https://maintenance.example.invalid'):
         unitdir = self.root / 'usr/lib/systemd/system'
         unitdir.mkdir(parents=True)
-        for service in ('NetworkManager.service', 'ssh.service', 'ssh-hostkeys-generate.service'):
+        for service in ('NetworkManager.service', 'ssh.service', 'ssh-hostkeys-generate.service',
+                        'avahi-daemon.service'):
             (unitdir / service).write_text(
                 '[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n')
         network = self.root / 'etc/systemd/network'
@@ -117,6 +118,8 @@ class FactoryImageTests(unittest.TestCase):
         self.assertEqual(record['source_commit'], 'a' * 40)
         self.assertEqual(record['hardware'], 'raspberry-pi-5')
         self.assertNotIn('business', record)
+        self.assertFalse((self.root / 'etc/systemd/system/multi-user.target.wants'
+                          / 'avahi-daemon.service').is_symlink())
         supplied = json.loads(maintenance.read_text())
         supplied['device_key'] = 'must-not-ship'
         maintenance.write_text(json.dumps(supplied))
@@ -130,9 +133,18 @@ class FactoryImageTests(unittest.TestCase):
         timer = subprocess.run(['systemctl', '--root', str(self.root), 'is-enabled',
                                 'cns-rpi-maintenance.timer'], capture_output=True, text=True)
         self.assertEqual(timer.stdout.strip(), 'disabled', timer.stderr)
+        mdns = subprocess.run(['systemctl', '--root', str(self.root), 'is-enabled',
+                               'avahi-daemon.service'], capture_output=True, text=True)
+        self.assertEqual(mdns.stdout.strip(), 'enabled', mdns.stderr)
         record = verify_rootfs(self.root, 'a' * 40, mode='lan')
         self.assertEqual(record['maintenance_mode'], 'lan')
         self.assertIsNone(record['server_url'])
+        mdns_gate = self.root / 'etc/systemd/system/avahi-daemon.service.d/10-cns-provisioned.conf'
+        gate_rules = mdns_gate.read_text()
+        mdns_gate.write_text('[Unit]\n')
+        with self.assertRaisesRegex(ValueError, 'provisioning gate'):
+            verify_rootfs(self.root, 'a' * 40, mode='lan')
+        mdns_gate.write_text(gate_rules)
         (self.root / 'boot/firmware/cns-lan-image').write_text('bad')
         with self.assertRaisesRegex(ValueError, 'boot marker'):
             verify_rootfs(self.root, 'a' * 40, mode='lan')
@@ -171,6 +183,7 @@ class FactoryImageTests(unittest.TestCase):
         self.assertEqual(config['env']['CNS_FACTORY_MODE'], 'lan')
         self.assertEqual(config['env']['CNS_MAINTENANCE_SERVER_URL'], '')
         self.assertIn('wpasupplicant', config['packages'])
+        self.assertIn('avahi-daemon', config['packages'])
         with self.assertRaisesRegex(ValueError, 'HTTPS'):
             module.write_config(self.archive, self.digest, 'a' * 40, output,
                                 self.business, '')
