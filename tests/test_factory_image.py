@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.build_release_package import build_package
+from scripts.image.verify import verify_rootfs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,26 +47,37 @@ class FactoryImageTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    @unittest.skipUnless(shutil.which('systemctl') and os.name == 'posix', 'requires Linux offline systemctl')
-    def test_real_release_seeds_offline_links_and_units_without_field_identity(self):
+    def seed_release(self, mode='server', server_url='https://maintenance.example.invalid'):
         unitdir = self.root / 'usr/lib/systemd/system'
         unitdir.mkdir(parents=True)
-        (unitdir / 'NetworkManager.service').write_text('[Unit]\nDescription=Fixture network manager\n[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n')
+        for service in ('NetworkManager.service', 'ssh.service', 'ssh-hostkeys-generate.service'):
+            (unitdir / service).write_text(
+                '[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=multi-user.target\n')
         network = self.root / 'etc/systemd/network'
         network.mkdir(parents=True)
         for name in ('01-eth0.network', '02-wlan0.network'):
             (network / name).write_text('[Match]\nName=*\n')
         (self.root / 'etc/passwd').write_text(f'dcdw:x:{os.getuid()}:{os.getgid()}::/home/dcdw:/bin/bash\n')
+        (self.root / 'etc/shadow').write_text('dcdw:!:1:0:99999:7:::\n')
+        (self.root / 'etc/group').write_text('dcdw:x:1000:\n')
         module = self.module()
         run = subprocess.run
+
         def native_boundary(command, **kwargs):
             # The fixture is ELF64 ARM64, while this test also runs on x86 WSL.
             if command[0] == 'chroot':
                 return subprocess.CompletedProcess(command, 0, '', '')
             return run(command, **kwargs)
+
         with patch.object(module.subprocess, 'run', side_effect=native_boundary):
-            release = module.seed(self.root, self.archive, self.digest, 'a' * 40,
-                                  self.business, 'https://maintenance.example.invalid')
+            module.OfflineSystemd(self.root).enable('ssh-hostkeys-generate.service')
+            return module.seed(self.root, self.archive, self.digest, 'a' * 40,
+                               self.business, server_url, mode=mode)
+
+    @unittest.skipUnless(shutil.which('systemctl') and os.name == 'posix', 'requires Linux offline systemctl')
+    def test_real_release_seeds_offline_links_and_units_without_field_identity(self):
+        release = self.seed_release()
+        network = self.root / 'etc/systemd/network'
         self.assertEqual((self.root / 'opt/cns-rpi/current').resolve(), release / 'app')
         self.assertEqual((self.root / 'opt/cns-rpi/maintenance-current').resolve(), release / 'maintenance')
         helper = self.root / 'usr/local/libexec/cns-rpi-apply-config'
@@ -101,12 +113,7 @@ class FactoryImageTests(unittest.TestCase):
         self.assertEqual(parsed['ipv4']['method'], 'auto')
         self.assertEqual(parsed['ipv6']['method'], 'auto')
         self.assertEqual(profile.stat().st_mode & 0o777, 0o600)
-        (self.root / 'etc/shadow').write_text('dcdw:!:1:0:99999:7:::\n')
-        (self.root / 'etc/group').write_text('dcdw:x:1000:\n')
-        verifier_spec = importlib.util.spec_from_file_location('image_verify', ROOT / 'scripts/image/verify.py')
-        verifier = importlib.util.module_from_spec(verifier_spec)
-        verifier_spec.loader.exec_module(verifier)
-        record = verifier.verify_rootfs(self.root, 'a' * 40)
+        record = verify_rootfs(self.root, 'a' * 40)
         self.assertEqual(record['source_commit'], 'a' * 40)
         self.assertEqual(record['hardware'], 'raspberry-pi-5')
         self.assertNotIn('business', record)
@@ -114,7 +121,21 @@ class FactoryImageTests(unittest.TestCase):
         supplied['device_key'] = 'must-not-ship'
         maintenance.write_text(json.dumps(supplied))
         with self.assertRaisesRegex(ValueError, 'unexpected credentials'):
-            verifier.verify_rootfs(self.root, 'a' * 40)
+            verify_rootfs(self.root, 'a' * 40)
+
+    @unittest.skipUnless(shutil.which('systemctl') and os.name == 'posix', 'requires Linux offline systemctl')
+    def test_lan_image_seeds_firstboot_and_retains_inactive_maintenance(self):
+        self.seed_release(mode='lan', server_url='')
+        self.assertTrue((self.root / 'opt/cns-rpi/maintenance-current').is_dir())
+        timer = subprocess.run(['systemctl', '--root', str(self.root), 'is-enabled',
+                                'cns-rpi-maintenance.timer'], capture_output=True, text=True)
+        self.assertEqual(timer.stdout.strip(), 'disabled', timer.stderr)
+        record = verify_rootfs(self.root, 'a' * 40, mode='lan')
+        self.assertEqual(record['maintenance_mode'], 'lan')
+        self.assertIsNone(record['server_url'])
+        (self.root / 'boot/firmware/cns-lan-image').write_text('bad')
+        with self.assertRaisesRegex(ValueError, 'boot marker'):
+            verify_rootfs(self.root, 'a' * 40, mode='lan')
 
     def test_runtime_config_uses_embedded_manifest_dependencies_and_build_inputs(self):
         output = self.base / 'runtime.yaml'
@@ -140,6 +161,19 @@ class FactoryImageTests(unittest.TestCase):
                 module.write_config(self.archive, digest, commit, output,
                                     self.business, 'https://maintenance.example.invalid')
             self.assertFalse(output.exists())
+
+    def test_lan_build_inputs_do_not_require_a_maintenance_server(self):
+        output = self.base / 'runtime.yaml'
+        module = self.module()
+        module.write_config(self.archive, self.digest, 'a' * 40, output,
+                            self.business, '', mode='lan')
+        config = json.loads(output.read_text())
+        self.assertEqual(config['env']['CNS_FACTORY_MODE'], 'lan')
+        self.assertEqual(config['env']['CNS_MAINTENANCE_SERVER_URL'], '')
+        self.assertIn('wpasupplicant', config['packages'])
+        with self.assertRaisesRegex(ValueError, 'HTTPS'):
+            module.write_config(self.archive, self.digest, 'a' * 40, output,
+                                self.business, '')
 
     def test_seed_rejects_the_live_host_root_before_writing(self):
         with self.assertRaises(ValueError):

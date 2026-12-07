@@ -2,9 +2,17 @@ name: Factory image
 on:
   workflow_dispatch:
     inputs:
-      server_url:
-        description: HTTPS maintenance server URL (no credentials)
+      mode:
+        description: Server-managed or LAN-only image
+        type: choice
+        options:
+          - server
+          - lan
+        default: server
         required: true
+      server_url:
+        description: HTTPS maintenance server URL (server mode only)
+        required: false
         type: string
       business_config:
         description: Tracked common business config path (no per-device identity)
@@ -36,13 +44,14 @@ jobs:
           path: dist
       - name: Build factory image from the tested source commit
         env:
-          MAINTENANCE_SERVER_URL: ${{ inputs.server_url || 'https://maintenance.example.invalid' }}
+          CNS_FACTORY_MODE: ${{ inputs.mode || 'server' }}
+          MAINTENANCE_SERVER_URL: ${{ inputs.server_url || (github.event_name == 'push' && 'https://maintenance.example.invalid') || '' }}
           BUSINESS_CONFIG: ${{ inputs.business_config || 'config/config.example.json' }}
         run: |
           set -euo pipefail
           mkdir -p factory-output
           docker run --rm --privileged --platform linux/arm64 \
-            -e MAINTENANCE_SERVER_URL -e BUSINESS_CONFIG \
+            -e CNS_FACTORY_MODE -e MAINTENANCE_SERVER_URL -e BUSINESS_CONFIG \
             -v "$PWD:/work" -w /work debian:trixie bash -c '
               set -euo pipefail
               apt-get update

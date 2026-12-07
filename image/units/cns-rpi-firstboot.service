@@ -1,0 +1,11 @@
+[Unit]
+Description=Import CNS card setup before networking and services
+RequiresMountsFor=/boot/firmware
+Before=NetworkManager.service cns-rpi.service cellular-dialup.service ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/cns-rpi-provisioning/firstboot.py
+
+[Install]
+WantedBy=multi-user.target

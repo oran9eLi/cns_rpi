@@ -20,6 +20,8 @@ RETIRED_NETWORK_UNITS = ('systemd-networkd.service', 'systemd-networkd.socket',
                          'systemd-networkd-wait-online.service', 'iwd.service',
                          'ModemManager.service')
 
+LAN_PACKAGES = ('sudo', 'wpasupplicant', 'iw', 'rfkill')
+
 
 class OfflineSystemd(Systemd):
     def __init__(self, root):
@@ -33,7 +35,16 @@ class OfflineSystemd(Systemd):
         pass
 
 
-def write_config(archive, sha256, source_commit, output, business_config, server_url):
+def mode_config(mode, server_url):
+    if mode == 'server':
+        return maintenance_config(server_url)
+    if mode != 'lan' or server_url:
+        raise ValueError('LAN mode requires an empty maintenance server URL')
+    return None
+
+
+def write_config(archive, sha256, source_commit, output, business_config, server_url, *, mode='server'):
+    mode_config(mode, server_url)
     archive = Path(archive).resolve()
     with archive.open('rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != sha256:
@@ -49,21 +60,49 @@ def write_config(archive, sha256, source_commit, output, business_config, server
             isinstance(name, str) and re.fullmatch('[a-z0-9][a-z0-9+.-]*', name)
             for name in dependencies):
         raise ValueError('invalid runtime dependencies')
-    maintenance_config(server_url)
     business_config = Path(business_config).resolve(strict=True)
     config = {
         'include': {'file': 'cns-rpi.yaml'},
-        'packages': dependencies,
+        'packages': list(dict.fromkeys(dependencies + (list(LAN_PACKAGES) if mode == 'lan' else []))),
         'artefact': {'version': source_commit},
         'env': {'CNS_RELEASE_ARCHIVE': str(archive), 'CNS_RELEASE_SHA256': sha256,
                 'CNS_SOURCE_COMMIT': source_commit, 'CNS_BUSINESS_CONFIG': str(business_config),
-                'CNS_MAINTENANCE_SERVER_URL': server_url},
+                'CNS_FACTORY_MODE': mode, 'CNS_MAINTENANCE_SERVER_URL': server_url},
     }
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     Path(output).write_text(json.dumps(config, indent=2) + '\n')
 
 
-def seed(root, archive, sha256, source_commit, business_config, server_url):
+def install_lan_provisioning(root, services):
+    libexec = root / 'usr/local/libexec'
+    provision = libexec / 'cns-rpi-provisioning'
+    provision.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / 'scripts/image/firstboot.py', provision / 'firstboot.py')
+    shutil.copyfile(ROOT / 'scripts/maintenance/lanctl.py', provision / 'lanctl.py')
+    (provision / 'firstboot.py').chmod(0o644)
+    (provision / 'lanctl.py').chmod(0o755)
+    (libexec / 'cns-rpi-lanctl').symlink_to('cns-rpi-provisioning/lanctl.py')
+    units = root / 'etc/systemd/system'
+    shutil.copyfile(ROOT / 'image/units/cns-rpi-firstboot.service', units / 'cns-rpi-firstboot.service')
+    for name in ('cns-rpi.service', 'cellular-dialup.service', 'ssh.service'):
+        dropin = units / f'{name}.d/10-cns-provisioned.conf'
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        gate = ('[Unit]\nAfter=cns-rpi-firstboot.service\n'
+                'ConditionPathExists=/var/lib/cns-rpi-lan/provisioned\n')
+        if name == 'ssh.service':
+            gate += 'ConditionPathExists=/var/lib/cns-rpi-lan/ssh-enabled\n'
+        dropin.write_text(gate, encoding='utf-8')
+    boot = root / 'boot/firmware'
+    boot.mkdir(parents=True, exist_ok=True)
+    (boot / 'cns-lan-image').write_text('1\n', encoding='ascii')
+    services._run('disable', 'cns-rpi-maintenance.timer')
+    services._run('mask', 'ssh.socket')
+    services.enable('cns-rpi-firstboot.service')
+    services.enable('ssh.service')
+
+
+def seed(root, archive, sha256, source_commit, business_config, server_url, *, mode='server'):
+    maintenance_settings = mode_config(mode, server_url)
     root = Path(root).resolve()
     if root == Path('/') or not root.is_dir():
         raise ValueError('an existing offline rootfs is required')
@@ -91,10 +130,16 @@ def seed(root, archive, sha256, source_commit, business_config, server_url):
                     "from cellular_dialup import load_cellular_config; "
                     "load_cellular_config('/var/lib/cns-rpi/config.json')"],
                    check=True, capture_output=True, text=True)
-    maintenance = root / 'etc/cns-rpi-maintenance.json'
-    maintenance.write_text(json.dumps(maintenance_config(server_url), indent=2) + '\n')
-    maintenance.chmod(0o644)
     business = json.loads(config.read_text())
+    if mode == 'lan' and any(business.get('mqtt', {}).get('auth', {}).values()):
+        raise ValueError('LAN factory image cannot include MQTT credentials')
+    maintenance = root / 'etc/cns-rpi-maintenance.json'
+    if maintenance_settings is not None:
+        maintenance.write_text(json.dumps(maintenance_settings, indent=2) + '\n')
+        maintenance.chmod(0o644)
+    else:
+        maintenance.unlink(missing_ok=True)
+        install_lan_provisioning(root, services)
     interface = business['cellular']['interface_name']
     profile = root / 'etc/NetworkManager/system-connections/cns-cellular.nmconnection'
     profile.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +175,8 @@ def main():
     parser.add_argument('--sha256', required=True)
     parser.add_argument('--source-commit', required=True)
     parser.add_argument('--business-config', type=Path, default=ROOT / 'config/config.example.json')
-    parser.add_argument('--server-url', required=True)
+    parser.add_argument('--mode', choices=('server', 'lan'), default='server')
+    parser.add_argument('--server-url', default='')
     parser.add_argument('--root', type=Path)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
@@ -138,12 +184,12 @@ def main():
         if args.output is None:
             parser.error('config requires --output')
         write_config(args.archive, args.sha256, args.source_commit, args.output,
-                     args.business_config, args.server_url)
+                     args.business_config, args.server_url, mode=args.mode)
     else:
         if args.root is None:
             parser.error('seed requires --root')
         seed(args.root, args.archive, args.sha256, args.source_commit,
-             args.business_config, args.server_url)
+             args.business_config, args.server_url, mode=args.mode)
 
 
 if __name__ == '__main__':
